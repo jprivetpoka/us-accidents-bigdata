@@ -169,15 +169,49 @@ services:
       - command: ["superset", "init"]
 
     command: ["/app/docker/docker-bootstrap.sh", "app-gunicorn"]
+  airflow:
+    build:
+      context: ./config/airflow
+    hostname: airflow
+    command: ["standalone"]
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:admin"
 
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: >-
+        python -c "import os; from urllib.parse import quote;
+        print('postgresql+psycopg2://postgres:' +
+        quote(os.environ['POSTGRES_PASSWORD'], safe='') +
+        '@postgres:5432/airflow_meta', end='')"
+
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      HADOOP_CONF_DIR: /opt/spark/conf/hadoop
+      HADOOP_USER_NAME: hadoop
+
+    ports:
+      - "127.0.0.1:8090:8080"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    volumes:
+      - airflow_data:/opt/airflow
+      - ./dags:/opt/airflow/dags:ro
+      - ./scripts:/opt/spark/work:ro
+      - ./config/hadoop:/opt/spark/conf/hadoop:ro
+      - ./config/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
 volumes:
   namenode_data:
   datanode1_data:
   datanode2_data:
   postgres_data:
-
+  airflow_data:
 
 configs:
   postgres_init:
     content: |
       CREATE DATABASE superset_meta;
+      CREATE DATABASE airflow_meta;
