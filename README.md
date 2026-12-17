@@ -1,12 +1,12 @@
 # US Accidents — Big Data Analytics
 
-Командный проект по анализу дорожно-транспортных происшествий в США на датасете **US Accidents (March 2023)**. Исходный CSV содержит **7 728 394 записи, 46 столбцов** и существенно превышает 0,5 ГБ. Обработка выполняется с использованием Hadoop HDFS и Apache Spark; результаты аналитики хранятся в PostgreSQL и отображаются в Apache Superset.
+Командный проект по анализу дорожно-транспортных происшествий в США на датасете **US Accidents (March 2023)**. Исходный CSV содержит **7 728 394 записи, 46 столбцов** и существенно превышает 0,5 ГБ. Обработка выполняется с использованием Hadoop HDFS и Apache Spark; результаты аналитики хранятся в PostgreSQL и отображаются в Apache Superset. Оркестрация повторного расчёта аналитических таблиц выполняется с помощью Apache Airflow.
 
 Гугл документ по этапам работы: https://docs.google.com/document/d/1A5e0463F-eojgZygB6DZNBpyIubzJymKjEN_AdXv7Uk/edit?usp=sharing
 
 ## 1. Архитектура и фактическое состояние проекта
 
-Текущая конфигурация Docker Compose включает **7 контейнеров**:
+Текущая конфигурация Docker Compose включает **8 контейнеров**:
 
 | Сервис | Назначение |
 |---|---|
@@ -14,8 +14,9 @@
 | `datanode-1`, `datanode-2` | Хранение блоков CSV и Parquet в HDFS (репликация — 2) |
 | `spark-master` | Управление Spark-задачами |
 | `spark-worker-1` | Выполнение Spark-задач |
-| `postgres` | Базы `analytics` и `superset_meta` |
+| `postgres` | Базы `analytics`, `superset_meta` и `airflow_meta` |
 | `superset` | Интерактивный аналитический дашборд |
+| `airflow` | Оркестрация Spark-задач, проверка и обновление аналитических таблиц |
 
 **Поток данных:**
 
@@ -29,6 +30,8 @@ HDFS /data/curated/accidents/ (Parquet)
     └──→ Spark / JDBC → PostgreSQL analytics → Apache Superset
 ```
 
+Apache Airflow управляет последовательностью проверки Parquet, расчёта агрегатов Spark и публикации результатов в PostgreSQL. При запуске DAG результаты сначала записываются в промежуточные таблицы (`*_stage`), а после проверки переносятся в основные таблицы.
+
 Проект организован в четыре этапа: **архитектура → обработка данных и ML → проверка гипотез → аналитическая БД и визуализация**.
 
 ## 2. Требования и структура файлов
@@ -40,7 +43,11 @@ us-accidents-bigdata/
 ├── config/
 │   ├── hadoop/
 │   ├── spark/
-│   └── superset/
+│   ├── superset/
+│   └── airflow/
+│       └── Dockerfile
+├── dags/
+│   └── us_accidents_analytics.py
 ├── data/                             # Локальные большие данные; не передаются через Git
 ├── docs/                             # Скрины и модель архитектуры
 ├── exports/
@@ -50,7 +57,8 @@ us-accidents-bigdata/
 │   ├── analytics/
 │   │   ├── build_state_analytics.py
 │   │   ├── build_weather_analytics.py
-│   │   └── build_time_analytics.py
+│   │   ├── build_time_analytics.py
+│   │   └── validate_and_publish.py
 │   ├── exploration/
 │   │   ├── data_exploration.ipynb
 │   │   └── inspect_raw.py
@@ -96,11 +104,42 @@ openssl rand -hex 32
 ### 3.2. Запуск контейнеров
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 docker compose ps
 ```
 
-В текущей конфигурации PostgreSQL при первом запуске должен содержать базы `analytics` и `superset_meta`. Убедитесь в их наличии до восстановления аналитики.
+При первом запуске автоматически создаются базы PostgreSQL `analytics`, `superset_meta` и `airflow_meta`. Убедитесь в их наличии до восстановления аналитики.
+
+#### Обновление ранее развёрнутого проекта
+
+Если проект уже запускался до добавления Airflow, после получения обновлённой версии сначала запустите существующий PostgreSQL:
+
+```bash
+docker compose up -d postgres
+docker compose ps postgres
+```
+
+После того как PostgreSQL получит статус `healthy`, создайте базу `airflow_meta`, если её ещё нет. SQL-инициализация в Docker Compose выполняется только при первом создании хранилища PostgreSQL.
+
+```bash
+docker compose exec -T postgres \
+  psql -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 'CREATE DATABASE airflow_meta'
+WHERE NOT EXISTS (
+    SELECT 1 FROM pg_database WHERE datname = 'airflow_meta'
+)
+\gexec
+SQL
+```
+
+Затем запустите обновлённую инфраструктуру:
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Удалять существующие Docker volumes или повторно импортировать данные не требуется.
 
 ### 3.3. Адреса сервисов
 
@@ -109,10 +148,20 @@ docker compose ps
 | HDFS NameNode | <http://localhost:9870> |
 | Spark Master | <http://localhost:8082> |
 | Apache Superset | <http://localhost:8088> |
+| Apache Airflow | <http://localhost:8090> |
 | PostgreSQL из контейнеров | `postgres:5432` |
 | PostgreSQL с компьютера | `localhost:5435` (согласно текущему README; проверить в Compose при изменении портов) |
 
 В Superset входите как `admin` с паролем `SUPERSET_ADMIN_PASSWORD` из `.env`.
+
+В Airflow входите как `admin`. Пароль автоматически генерируется при первом запуске и сохраняется в томе `airflow_data`. Получить его можно командой:
+
+```bash
+docker compose exec airflow \
+  cat /opt/airflow/simple_auth_manager_passwords.json.generated
+```
+
+Дополнительные переменные в `.env` для Airflow не требуются.
 
 ## 4. Исходные данные в HDFS
 
@@ -280,7 +329,7 @@ ML-результаты относятся к модели Random Forest: accura
 
 ## 7. Аналитические таблицы PostgreSQL
 
-Далее предусмотрены **два альтернативных пути**. Для быстрого развёртывания готового дашборда рекомендуется **7.1**; для пересчёта статистики из Parquet — **7.2**. Не нужно выполнять оба пути подряд.
+Далее предусмотрены **два альтернативных способа первоначального наполнения базы**. Для быстрого развёртывания готового дашборда рекомендуется **7.1**; для расчёта трёх агрегированных таблиц из Parquet вручную — **7.2**. Не нужно выполнять оба пути подряд. Для повторного пересчёта уже существующих аналитических таблиц используйте DAG Airflow (раздел 7.5).
 
 Перед пересчётом можно проверить JDBC-подключение Spark к PostgreSQL:
 
@@ -314,7 +363,7 @@ docker compose exec -T postgres \
 
 ### 7.2. Вариант Б — пересчитать статистику из Parquet
 
-Этот вариант требует готовых очищенных данных в HDFS (см. раздел 5). Запускайте команды по очереди:
+Этот вариант требует готовых очищенных данных в HDFS (см. раздел 5) и отсутствия трёх создаваемых агрегированных таблиц в PostgreSQL. Запускайте команды по очереди:
 
 **По штатам:**
 
@@ -358,7 +407,7 @@ docker compose exec spark-master \
   /opt/spark/work/analytics/build_time_analytics.py
 ```
 
-JDBC-драйвер PostgreSQL подключается через `config/spark/spark-defaults.conf`. Эти три скрипта создают/перезаписывают три агрегированные таблицы, **но не восстанавливают сами по себе** `ml_metrics`, `hypothesis_results` и `accidents_hourly_comparison`. Для полного дашборда потребуются результаты остальных этапов либо восстановление полного `analytics.sql` в чистую базу.
+JDBC-драйвер PostgreSQL подключается через `config/spark/spark-defaults.conf`. При обычном запуске эти три скрипта создают три агрегированные таблицы и завершаются с ошибкой, если соответствующая таблица уже существует. Они **не восстанавливают сами по себе** `ml_metrics`, `hypothesis_results` и `accidents_hourly_comparison`. Для полного дашборда потребуются результаты остальных этапов либо восстановление полного `analytics.sql` в чистую базу.
 
 ### 7.3. Проверка аналитической базы
 
@@ -393,6 +442,8 @@ docker compose exec -T postgres \
 
 ### 7.4. Как обновить SQL-экспорт после изменения аналитики
 
+При использовании Airflow выполняйте экспорт после успешного завершения DAG, когда промежуточные таблицы удалены.
+
 ```bash
 mkdir -p exports
 docker compose exec -T postgres \
@@ -406,6 +457,45 @@ docker compose exec -T postgres \
 ```bash
 grep -E '^CREATE (TABLE|VIEW) public\.' exports/analytics.sql
 ```
+
+### 7.5. Оркестрация и обновление аналитики в Apache Airflow
+
+DAG `us_accidents_analytics` описан в файле `dags/us_accidents_analytics.py`. Airflow запускает существующие Spark-скрипты и управляет порядком выполнения задач. Обработка данных выполняется в Spark-кластере.
+
+**Перед запуском DAG:**
+
+- Убедитесь, что контейнеры запущены.
+- Загрузите очищенные Parquet-файлы в HDFS согласно разделу 5.2, если они ещё не загружены.
+- Убедитесь, что три основные агрегированные таблицы уже созданы в `analytics`. Для нового развёртывания с полным дашбордом сначала восстановите `exports/analytics.sql` согласно разделу 7.1. Повторно импортировать SQL в заполненную базу не требуется.
+
+**Запуск:**
+
+1. Откройте <http://localhost:8090> и войдите под пользователем `admin` (см. раздел 3.3).
+2. Выберите DAG `us_accidents_analytics`. При первом запуске может потребоваться подождать до нескольких минут, пока Airflow обнаружит файл DAG.
+3. Если DAG приостановлен, включите его и нажмите **Trigger DAG** («Запустить»).
+4. Откройте граф задач (Graph) и дождитесь завершения выполнения.
+
+```text
+check_curated
+    ↓
+build_state_analytics
+    ↓
+build_weather_analytics
+    ↓
+build_time_analytics
+    ↓
+validate_and_publish
+```
+
+| Задача | Назначение |
+|---|---|
+| `check_curated` | Проверка подготовленных данных Parquet в HDFS |
+| `build_state_analytics` | Расчёт статистики ДТП по штатам |
+| `build_weather_analytics` | Расчёт статистики по погодным условиям |
+| `build_time_analytics` | Расчёт статистики по времени |
+| `validate_and_publish` | Проверка и обновление основных таблиц PostgreSQL |
+
+При запуске через Airflow переменная `ANALYTICS_STAGE=1` переключает три Spark-скрипта в режим записи в промежуточные таблицы с окончанием `_stage`. Скрипт `scripts/analytics/validate_and_publish.py` проверяет агрегаты, обновляет содержимое основных таблиц и удаляет промежуточные таблицы в одной транзакции. При ошибке до успешной публикации существующие аналитические таблицы сохраняются.
 
 ## 8. Визуализация в Apache Superset
 
@@ -446,4 +536,4 @@ docker compose up -d     # Повторный запуск
 docker compose ps        # Состояние сервисов
 ```
 
-**Не выполняйте `docker compose down -v` без полного понимания последствий:** эта команда удаляет тома и может уничтожить данные HDFS и PostgreSQL.
+**Не выполняйте `docker compose down -v` без полного понимания последствий:** эта команда удаляет тома и может уничтожить данные HDFS и PostgreSQL, а также локальные файлы Airflow.

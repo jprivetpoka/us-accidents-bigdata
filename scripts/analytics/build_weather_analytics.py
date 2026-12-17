@@ -92,12 +92,18 @@ if total != 7728394:
     raise ValueError("Количество ДТП не совпадает")
 
 # 7. Настраиваем подключение к PostgreSQL
+stage_mode = os.environ.get("ANALYTICS_STAGE") == "1"
+target_table = "public.accidents_by_weather_year"
+
+if stage_mode:
+    target_table += "_stage"
+
 jdbc_options = {
     "url": "jdbc:postgresql://postgres:5432/analytics",
     "user": "postgres",
     "password": os.environ["POSTGRES_PASSWORD"],
     "driver": "org.postgresql.Driver",
-    "dbtable": "public.accidents_by_weather_year"
+    "dbtable": target_table
 }
 
 # 8. Записываем агрегаты в PostgreSQL
@@ -105,10 +111,10 @@ jdbc_options = {
     weather_stats.write
     .format("jdbc")
     .options(**jdbc_options)
-    .mode("errorifexists")
+    .mode("overwrite" if stage_mode else "errorifexists")
     .save()
 )
 
-print("Таблица accidents_by_weather_year создана")
+print(f"Таблица {target_table} записана в PostgreSQL")
 
 spark.stop()

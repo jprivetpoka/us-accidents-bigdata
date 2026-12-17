@@ -60,12 +60,18 @@ if totals["high_total"] != 1504047:
     raise ValueError("Количество ДТП с Severity 3-4 не совпадает")
 
 # 6. Подключаемся к локальному PostgreSQL
+stage_mode = os.environ.get("ANALYTICS_STAGE") == "1"
+target_table = "public.accidents_by_time"
+
+if stage_mode:
+    target_table += "_stage"
+
 jdbc_options = {
     "url": "jdbc:postgresql://postgres:5432/analytics",
     "user": "postgres",
     "password": os.environ["POSTGRES_PASSWORD"],
     "driver": "org.postgresql.Driver",
-    "dbtable": "public.accidents_by_time"
+    "dbtable": target_table
 }
 
 # 7. Записываем результат через JDBC
@@ -73,10 +79,10 @@ jdbc_options = {
     time_stats.write
     .format("jdbc")
     .options(**jdbc_options)
-    .mode("errorifexists")
+    .mode("overwrite" if stage_mode else "errorifexists")
     .save()
 )
 
-print("Таблица accidents_by_time создана в PostgreSQL")
+print(f"Таблица {target_table} записана в PostgreSQL")
 
 spark.stop()

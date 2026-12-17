@@ -45,12 +45,18 @@ if total != 7728394:
     raise ValueError("Количество ДТП не совпадает с исходным датасетом")
 
 # 5. Подключаемся к локальному PostgreSQL
+stage_mode = os.environ.get("ANALYTICS_STAGE") == "1"
+target_table = "public.accidents_by_state_year"
+
+if stage_mode:
+    target_table += "_stage"
+
 jdbc_options = {
     "url": "jdbc:postgresql://postgres:5432/analytics",
     "user": "postgres",
     "password": os.environ["POSTGRES_PASSWORD"],
     "driver": "org.postgresql.Driver",
-    "dbtable": "public.accidents_by_state_year"
+    "dbtable": target_table
 }
 
 # 6. Сохраняем агрегированную таблицу
@@ -58,10 +64,10 @@ jdbc_options = {
     state_stats.write
     .format("jdbc")
     .options(**jdbc_options)
-    .mode("errorifexists")
+    .mode("overwrite" if stage_mode else "errorifexists")
     .save()
 )
 
-print("Таблица accidents_by_state_year создана в PostgreSQL")
+print(f"Таблица {target_table} записана в PostgreSQL")
 
 spark.stop()
